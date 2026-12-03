@@ -5,6 +5,7 @@
 #include "raster.h"
 #include "clip3d.h"
 #include "objload.h"
+#include "lighting.h"
 
 /* 手动声明 GetAsyncKeyState（避免 include <windows.h> 与课程版 GLUT.H 冲突），
    用于 idle 里轮询 WASD 键状态 —— GLUT 的 keyboard 回调在鼠标按钮按住时不触发 */
@@ -17,6 +18,8 @@ extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
  *   按住右键 + W/A/S/D  : 相机前后 / 左右绕转
  *   滚轮                : dolly 拉近拉远
  *   m    加载 / 隐藏 OBJ 模型
+ *   R    开启/关闭彩虹面
+ *   s    循环切换光照模式（全部->去阴影->去高光->去漫反射->基础灰白）
  *   h    面片填充+深度消隐 <-> 纯线框
  *   b    开启/关闭 z-buffer 深度测试（看每面颜色差异）
  *   n/N  近平面推远/拉近（展示切割截面）
@@ -42,17 +45,11 @@ int    gFill = 1;               /* 1 = 面片填充 + z-buffer；0 = 纯线框 *
 static int gRmbDown = 0;
 static int gLastX = 0, gLastY = 0;
 
-#define OBJ_PATH "C:/Users/21505/Desktop/ComputerGraphics/cube_torus.obj"
-static ObjMesh gObj = { 0, 0, 0, 0, 3, {0.75, 0.55, 0.30}, 0, {{0}} };
+#define OBJ_PATH "D:/CG_homework/model/cube_torus.obj"
+static ObjMesh gObj = { 0, 0, 0, 0, 3, {0.8, 0.8, 0.8}, 0, {{0}} };
 static int gShowObj = 0;
-
-/* 近平面截面：收集近平面切割产生的交点（视图空间），绘制成橙色截面 cap */
-#define MAX_CAP 32768
-static Vec3   gCap[MAX_CAP];
-static int    gCapN = 0;
-static double gCapSx[MAX_CAP], gCapSy[MAX_CAP];   /* 投影后的屏幕坐标 */
-static int    gCapOrder[MAX_CAP];
-static double gCapCx, gCapCy;                      /* 排序中心 */
+///添加一个彩色面开关
+static int gRainbowFace = 0;   /* 默认灰白纯色，按 R 切换彩虹面 */
 
 /* HSV 转 RGB，用于给每个面生成彩虹色 */
 static void hsvToRgb(double h, double s, double v, Vec3* out)
@@ -85,24 +82,9 @@ static void assignRainbowFaceColors(ObjMesh* mesh)
     }
 }
 
-/* 按屏幕极角排序截面点（用于三角扇填充） */
-static bool capAngleLess(int a, int b)
-{
-    double aa = atan2(gCapSy[a] - gCapCy, gCapSx[a] - gCapCx);
-    double ab = atan2(gCapSy[b] - gCapCy, gCapSx[b] - gCapCx);
-    return aa < ab;
-}
 
-/* 手写选择排序（避免 <algorithm>/<stdlib.h> 与课程版 GLUT.H 冲突） */
-static void capSort(int* order, int m)
-{
-    for (int i = 0; i < m - 1; i++) {
-        int best = i;
-        for (int j = i + 1; j < m; j++)
-            if (capAngleLess(order[j], order[best])) best = j;
-        if (best != i) { int t = order[i]; order[i] = order[best]; order[best] = t; }
-    }
-}
+
+
 
 
 /* ================= 显示 ================= */
@@ -110,7 +92,6 @@ void display(void)
 {
     glClear(GL_COLOR_BUFFER_BIT);
     zbufClear();                            /* 深度缓冲清零 */
-    gCapN = 0;                              /* 截面点清零 */
 
     Matrix V = viewMatrix();
 
@@ -118,8 +99,23 @@ void display(void)
         ObjMesh* mesh = &gObj;
         Matrix M = matrixMut(gModel, mesh->model);
 
+        /* 预计算世界系顶点（阴影检测用） */
+        Vec3* wverts = new Vec3[mesh->nv];
+        for (int i = 0; i < mesh->nv; i++)
+            wverts[i] = applyMatrix(M, mesh->v[i]);
+
         for (int f = 0; f < mesh->nf; f++) {
             const int* idx = &mesh->face[f * mesh->n];
+
+            /* 0. 世界系面法向量 + 面中心（光照用） */
+            Vec3 fnorm = vnorm(vcross(vsub(wverts[idx[1]], wverts[idx[0]]),
+                                      vsub(wverts[idx[2]], wverts[idx[0]])));
+            Vec3 fcen  = { (wverts[idx[0]].x + wverts[idx[1]].x + wverts[idx[2]].x) / 3.0,
+                           (wverts[idx[0]].y + wverts[idx[1]].y + wverts[idx[2]].y) / 3.0,
+                           (wverts[idx[0]].z + wverts[idx[1]].z + wverts[idx[2]].z) / 3.0 };
+            /* 法向量统一朝外（朝眼睛），避免卷绕方向不一致导致光照错误 */
+            Vec3 toEye = vsub(gEye, fcen);
+            if (vdot(fnorm, toEye) < 0.0) { fnorm.x = -fnorm.x; fnorm.y = -fnorm.y; fnorm.z = -fnorm.z; }
 
             /* 1. 逐顶点：局部 -> 世界 -> 视图 */
             Vec3 vv[8];
@@ -131,8 +127,7 @@ void display(void)
             int capn = 0;
             int nc = clipFrustum(vv, mesh->n, cv, 16, capv, 16, &capn);
             if (nc < 3) continue;
-            for (int i = 0; i < capn && gCapN < MAX_CAP; i++)
-                gCap[gCapN++] = capv[i];
+
 
             /* 3. 投影 -> 屏幕像素 */
             double sx[16], sy[16], zv[16];
@@ -153,7 +148,7 @@ void display(void)
             }
             if (area <= 0.0) continue;
 
-            Vec3 col = mesh->faceColor ? mesh->faceColor[f] : mesh->color;
+            Vec3 col = mesh->faceColor ? mesh->faceColor[f] : shadePhong(mesh->color, fcen, fnorm, wverts, mesh->face, mesh->nf);
 
             /* 5. z-buffer 逐像素深度测试（三角扇拆三角） */
             if (gFill) {
@@ -173,6 +168,7 @@ void display(void)
                 drawLine(iround(sx[i]), iround(sy[i]), iround(sx[j]), iround(sy[j]));
             }
         }
+        delete[] wverts;
     }
 
 
@@ -202,6 +198,7 @@ void keyboard(unsigned char k, int x, int y)
     case 'p': gPersp = !gPersp; break;
     case 'h': gFill = !gFill; break;
     case 'b': gZbufOn = !gZbufOn; break;
+    case 's': cycleLightingMode(); break;   /* 循环切换光照模式 */
 
     case 'm': {
         if (gObj.nv == 0) {                 /* 第一次按：读文件 */
@@ -220,7 +217,11 @@ void keyboard(unsigned char k, int x, int y)
         }
         break;
     }
-
+    case 'R':
+        gRainbowFace = !gRainbowFace;
+        if (gRainbowFace) assignRainbowFaceColors(&gObj);      /* 开启：重新生成每面彩虹色 */
+        else { delete[] gObj.faceColor; gObj.faceColor = 0; }  /* 关闭：清除，回退到固定颜色 */
+        break;
     case 'r':
         gModel = identity();
         gD = -2.0;  gPersp = 0;  gFill = 1;
@@ -313,7 +314,8 @@ int main(int argc, char** argv)
             gObj.face = ff;
             gObj.n = 3;
             gObj.model = identity();
-            assignRainbowFaceColors(&gObj);
+            if (gRainbowFace) { assignRainbowFaceColors(&gObj); }
+            
             gShowObj = 1;
         }
     }

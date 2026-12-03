@@ -30,7 +30,10 @@
     <ClCompile Include="..\3d\raster.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="lighting.cpp">
+    <ClCompile Include="display.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="..\3d\lighting.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
   </ItemGroup>
